@@ -1,0 +1,1316 @@
+#!/usr/bin/env python3
+"""chats: one Home tab for every open Claude Code and Codex chat.
+
+usage: chats [--demo] [--help] [--version]
+
+  --demo   try it with made-up chats (reads nothing, touches nothing)
+
+Click a card, or press its number, to jump to that chat.
+
+  arrows  move          enter  open         1-9  jump straight to a chat
+  n       new Claude    c      new Codex    r    rename
+  x       close         q      quit
+
+Settings (optional): ~/.config/chats/config.json
+"""
+import calendar, curses, glob, json, locale, os, re, shutil, signal, sqlite3, subprocess, sys, threading, time
+
+VERSION = "1.0.0"
+
+HOME = os.path.expanduser("~")
+SESS_DIR = f"{HOME}/.claude/sessions"
+PROJ_DIR = f"{HOME}/.claude/projects"
+CODEX_DIR = f"{HOME}/.codex"
+CONFIG_DIR = f"{HOME}/.config/chats"
+STATE_FILE = f"{CONFIG_DIR}/state.json"
+DEMO = "--demo" in sys.argv[1:]
+
+# ───────────────────────── settings ──────────────────────────────────────────
+DEFAULTS = {
+    "claude_command": "claude",  # what "new Claude chat" runs
+    "codex_command": "codex",    # what "new Codex chat" runs
+    "short_names": True,         # let Claude Haiku turn long titles into 1-3 word names
+}
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if DEMO:
+        return cfg
+    try:
+        with open(f"{CONFIG_DIR}/config.json") as f:
+            user = json.load(f)
+        cfg.update({k: v for k, v in user.items() if k in DEFAULTS and type(v) is type(DEFAULTS[k])})
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        sys.exit(f"chats: can't read {CONFIG_DIR}/config.json: {e}")
+    return cfg
+
+CONFIG = load_config()
+NEW_CMDS = {"claude": CONFIG["claude_command"], "codex": CONFIG["codex_command"]}
+
+def installed_agents():
+    """Only show a section for the tools you actually have."""
+    if DEMO:
+        return ["claude", "codex"]
+    have = [a for a, d in (("claude", SESS_DIR), ("codex", CODEX_DIR)) if shutil.which(a) or os.path.isdir(d)]
+    return have or ["claude"]
+
+AGENTS = installed_agents()
+SPIN = "◐◓◑◒"
+SELF = os.path.realpath(__file__)
+
+# ───────────────────────── state (renames, what you've seen) ─────────────────
+def load_state():
+    if DEMO:
+        return {"names": {}, "seen": {}, "merge_asked": True}
+    try:
+        with open(STATE_FILE) as f:
+            s = json.load(f)
+    except Exception:
+        s = {}
+    s.setdefault("names", {}); s.setdefault("seen", {}); s.setdefault("merge_asked", False)
+    return s
+
+def save_state(s):
+    if DEMO:
+        return
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+# ───────────────────────── AppleScript helpers ───────────────────────────────
+def osa(script, timeout=5):
+    if DEMO:
+        return ""
+    try:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+def quoted(text):
+    """A string as an AppleScript literal."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+def osa_bg(script):
+    threading.Thread(target=osa, args=(script,), daemon=True).start()
+
+FIND_TAB = '''
+on findTab(theTTY)
+  tell application "Terminal"
+    repeat with w in windows
+      try
+        repeat with t in tabs of w
+          if tty of t is theTTY then return {w, t}
+        end repeat
+      end try
+    end repeat
+  end tell
+  return missing value
+end findTab
+'''
+
+def jump_to(tty):
+    osa(FIND_TAB + f'''
+set r to findTab("{tty}")
+if r is not missing value then
+  tell application "Terminal"
+    set {{w, t}} to r
+    set selected of t to true
+    set index of w to 1
+    activate
+  end tell
+end if''')
+
+def new_chat(merged, agent="claude"):
+    cmd = quoted(NEW_CMDS[agent])
+    if merged:  # open as a tab next to Home
+        osa(FIND_TAB + f'''
+set r to findTab("{MY_TTY}")
+tell application "Terminal"
+  activate
+  if r is not missing value then set index of (item 1 of r) to 1
+end tell
+delay 0.15
+tell application "System Events" to keystroke "t" using command down
+delay 0.3
+tell application "Terminal" to do script {cmd} in selected tab of front window''')
+    else:
+        osa(f'tell application "Terminal" to do script {cmd}\ntell application "Terminal" to activate')
+
+def close_tab(tty):
+    osa(FIND_TAB + f'''
+set r to findTab("{tty}")
+if r is missing value then return
+tell application "Terminal"
+  set {{w, t}} to r
+  if (count of tabs of w) is 1 then
+    close w
+  else
+    set selected of t to true
+    set index of w to 1
+    activate
+    delay 0.15
+    tell application "System Events" to keystroke "w" using command down
+  end if
+end tell
+delay 0.2
+set h to findTab("{MY_TTY}")
+if h is not missing value then
+  tell application "Terminal"
+    set selected of (item 2 of h) to true
+    set index of (item 1 of h) to 1
+  end tell
+end if''')
+
+def merge_windows():
+    osa(FIND_TAB + f'''
+set r to findTab("{MY_TTY}")
+tell application "Terminal"
+  activate
+  if r is not missing value then set index of (item 1 of r) to 1
+end tell
+delay 0.2
+tell application "System Events" to tell process "Terminal" to click menu item "Merge All Windows" of menu "Window" of menu bar 1
+delay 0.3
+set r to findTab("{MY_TTY}")
+if r is not missing value then tell application "Terminal" to set custom title of (item 2 of r) to "Home"''')
+
+def notify(title, msg):
+    osa_bg(f'display notification {quoted(msg)} with title {quoted(title)} sound name "Glass"')
+
+# ───────────────────────── window titles: what each chat says it's doing ──────
+# Both apps keep their Terminal title live, so it beats any file on disk:
+#   Claude  "◐ Name" working · "✳ Name" not working
+#   Codex   "⠋ Name | folder" working · "Name | folder" not · "folder" = fresh chat
+SPIN_RE = re.compile(r"^[\u2800-\u28ff◐◓◑◒]\s+")
+SETTLE = 4  # seconds a title must disagree with the file before the title wins
+
+class Titles:
+    def __init__(self):
+        self.tabs = {}   # tty -> (text without spinner, spinning, spinning/stopped since)
+        self.at = 0
+        self.lock = threading.Lock()
+
+    def update(self, pairs):
+        now = time.time()
+        with self.lock:
+            new = {}
+            for tty, raw in pairs:
+                text = SPIN_RE.sub("", raw).strip()
+                spin = text != raw.strip()
+                old = self.tabs.get(tty)
+                new[tty] = (text, spin, old[2] if old and old[1] == spin else now)
+            self.tabs, self.at = new, now
+
+    def get(self, tty):
+        """-> (text, spinning, since) or None when we can't currently see that tab."""
+        with self.lock:
+            return self.tabs.get(tty) if time.time() - self.at < 15 else None
+
+TITLES = Titles()
+
+def settle(kind, since, title):
+    """Correct a working/finished status from disk with what the window shows."""
+    if title:
+        _, spin, changed = title
+        if time.time() - changed >= SETTLE:
+            if kind == "working" and not spin:
+                return "done", changed
+            if kind in ("done", "idle") and spin:
+                return "working", changed
+    return kind, since
+
+# ───────────────────────── reading sessions ──────────────────────────────────
+_transcript_cache = {}  # sid -> path
+_title_cache = {}       # sid -> (mtime, title)
+
+def transcript_path(sid):
+    p = _transcript_cache.get(sid)
+    if p and os.path.exists(p):
+        return p
+    hits = glob.glob(f"{PROJ_DIR}/*/{sid}.jsonl")
+    p = hits[0] if hits else None
+    _transcript_cache[sid] = p
+    return p
+
+def tail_lines(path, nbytes=200_000):
+    with open(path, "rb") as f:
+        f.seek(0, 2); size = f.tell()
+        f.seek(max(0, size - nbytes))
+        data = f.read().decode("utf-8", "ignore")
+    lines = data.splitlines()
+    return lines[1:] if size > nbytes else lines
+
+def read_transcript(sid):
+    """-> (ai_title or None, pending_question bool, last reply preview)"""
+    p = transcript_path(sid)
+    if not p:
+        return None, False, "", False
+    try:
+        mtime = os.path.getmtime(p)
+    except OSError:
+        return None, False, "", False
+    cached = _title_cache.get(sid)
+    if cached and cached[0] == mtime:
+        return cached[1], cached[2], cached[3], cached[4]
+    title, question, last_seen, preview = None, False, None, None
+    try:
+        # Claude also logs bulky internal lines, so look further back until there's a message.
+        for nbytes in (200_000, 3_000_000, 1 << 40):
+            for line in reversed(tail_lines(p, nbytes)):
+                if '"type":"api-request"' in line[:200]:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                t = d.get("type")
+                if t == "ai-title" and not title:
+                    title = d.get("aiTitle")
+                if t in ("assistant", "user") and last_seen is None:
+                    last_seen = d
+                if t == "assistant" and preview is None:
+                    for c in (d.get("message") or {}).get("content") or []:
+                        if isinstance(c, dict) and c.get("type") == "text" and c.get("text", "").strip():
+                            preview = c["text"]
+                if title and last_seen is not None and preview is not None:
+                    break
+            if last_seen is not None and (preview is not None or cached):
+                break
+            if cached and nbytes > 200_000:
+                break  # known chat: never re-read the whole file every second
+        if not title and cached:
+            title = cached[1]
+        if not title:  # title older than the tail: scan whole file once
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if '"ai-title"' in line:
+                        try: title = json.loads(line).get("aiTitle") or title
+                        except Exception: pass
+        if last_seen and last_seen.get("type") == "assistant":
+            for c in (last_seen.get("message") or {}).get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == "AskUserQuestion":
+                    question = True
+    except Exception:
+        pass
+    preview = one_line(preview) if preview else (cached[3] if cached else "")
+    talked = last_seen is not None or bool(preview) or bool(cached and cached[4])
+    _title_cache[sid] = (mtime, title, question, preview, talked)
+    return title, question, preview, talked
+
+def one_line(text):
+    """Markdown reply -> its first real line, plain."""
+    for ln in text.strip().splitlines():
+        ln = re.sub(r"[*_`#>]+", "", ln).strip(" -•\t")
+        ln = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", ln)
+        if len(ln) > 2:
+            return ln
+    return ""
+
+def pid_ttys(pids):
+    if not pids:
+        return {}
+    try:
+        out = subprocess.run(["ps", "-o", "pid=,tty=,comm=", "-p", ",".join(map(str, pids))],
+                             capture_output=True, text=True).stdout
+    except Exception:
+        return {}
+    res = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and "claude" in parts[2] and parts[1] not in ("??", ""):
+            res[int(parts[0])] = "/dev/" + parts[1]
+    return res
+
+def read_sessions(state):
+    raw = []
+    for f in glob.glob(f"{SESS_DIR}/*.json"):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+        except Exception:
+            continue
+        if d.get("kind") == "interactive" and d.get("pid"):
+            raw.append(d)
+    ttys = pid_ttys([d["pid"] for d in raw])
+    chats = []
+    for d in raw:
+        tty = ttys.get(d["pid"])
+        if not tty:
+            continue  # not running anymore -> old chat, skip
+        sid = d["sessionId"]
+        ai_title, question, preview, talked = read_transcript(sid)
+        manual = True
+        if sid in state["names"]:
+            title = state["names"][sid]
+        elif d.get("nameSource") == "user" and d.get("name"):
+            title = d["name"][:1].upper() + d["name"][1:]
+        else:
+            title, manual = ai_title or "New chat", False
+        st = d.get("status", "idle")
+        since = (d.get("statusUpdatedAt") or d.get("updatedAt") or d.get("startedAt") or 0) / 1000
+        win = TITLES.get(tty)
+        if win and not win[1] and not win[0].startswith("✳"):
+            win = None  # not a title Claude set, so it says nothing about status
+        bg = False
+        if question:
+            kind = "question"
+        elif st in ("busy", "shell", "idle"):
+            # "shell" = the reply is finished but a background command is still running
+            kind = "working" if st == "busy" else "done" if talked else "idle"
+            kind, since = settle(kind, since, win)
+            bg = kind == "done" and st != "idle"
+        else:
+            kind = "needs"
+        chats.append(dict(sid=sid, pid=d["pid"], tty=tty, title=title, kind=kind,
+                          since=since, started=d.get("startedAt", 0), agent="claude", bg=bg, preview=preview, manual=manual))
+    chats.sort(key=lambda c: c["started"])
+    return chats
+
+# ───────────────────────── Codex chats ───────────────────────────────────────
+# Codex TUIs share an app-server daemon, so a Terminal process doesn't say which
+# thread it's on, but its window title does: we look that name up in state_N.sqlite.
+# If a title can't settle it, we pair the window with a thread the daemon has open.
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+def codex_procs():
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,tty=,lstart=,command="],
+                             capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return []
+    procs = []
+    for line in out.splitlines():
+        p = line.split(None, 7)
+        if len(p) < 8 or p[1] in ("??", ""):
+            continue
+        cmd = p[7]
+        argv = cmd.split()
+        if os.path.basename(argv[0]) != "codex" or any(a in ("app-server", "exec", "e", "mcp-server") for a in argv[1:2]):
+            continue
+        try:
+            start = time.mktime(time.strptime(" ".join(p[2:7]), "%a %b %d %H:%M:%S %Y"))
+        except Exception:
+            continue
+        resume = None
+        if "resume" in argv:
+            m = UUID_RE.search(cmd)
+            resume = m.group(0) if m else None
+        procs.append(dict(pid=int(p[0]), tty="/dev/" + p[1], start=start, resume=resume))
+    return procs
+
+def _ro(path):
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1, check_same_thread=False)
+
+def codex_db():
+    """Codex's newest thread database (the number goes up when its format changes)."""
+    found = glob.glob(f"{CODEX_DIR}/state_*.sqlite")
+    if not found:
+        raise FileNotFoundError("no Codex database yet")
+    return _ro(max(found, key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0)))
+
+def codex_name(win):
+    """Window title -> the thread name in it; "" = fresh chat; None = can't tell."""
+    if not win or not win[0] or win[0] == "Terminal":
+        return None
+    return win[0].rsplit(" | ", 1)[0].strip() if " | " in win[0] else ""
+
+def _plain(text):
+    return " ".join(re.sub(r"[`*_#]", "", text or "").split()).lower()
+
+def same_name(shown, *names):
+    """Does a (maybe cut off with ...) title match one of these full names?"""
+    want = _plain(shown)
+    cut = want.endswith(("...", "…"))
+    want = want.rstrip(".…").rstrip() if cut else want
+    return bool(want) and any(_plain(n).startswith(want) if cut else _plain(n) == want for n in names if n)
+
+class CodexWatcher:
+    """Background: live codex processes -> the thread each one is showing."""
+    def __init__(self):
+        self.procs = []
+        self.thread = {}   # pid -> thread id
+        self.lock = threading.Lock()
+        if "codex" in AGENTS and not DEMO:
+            threading.Thread(target=self.loop, daemon=True).start()
+
+    def snapshot(self):
+        with self.lock:
+            return [dict(p, thread=self.thread.get(p["pid"])) for p in self.procs]
+
+    def loop(self):
+        while True:
+            try:
+                self.tick()
+            except Exception:
+                pass
+            time.sleep(1.5)
+
+    def tick(self):
+        procs = codex_procs()
+        thread = {}
+        if procs:
+            state = None
+            try:
+                state = codex_db()
+                thread = self.identify(state, procs)
+            except Exception:
+                thread = dict(self.thread)  # database busy or missing: keep what we knew
+            finally:
+                if state is not None:
+                    state.close()
+        with self.lock:
+            self.procs, self.thread = procs, thread
+
+    def identify(self, state, procs):
+        rows = state.execute(
+            "select id, name, title, first_user_message, created_at, rollout_path from threads "
+            "where archived = 0 and source != 'exec' and source not like '%subagent%' "
+            "order by updated_at desc limit 300").fetchall()
+        found, unsure = {}, []
+        for p in procs:
+            name = codex_name(TITLES.get(p["tty"]))
+            if name == "":
+                continue  # fresh chat: no thread yet
+            hits = [r for r in rows if same_name(name, r[1], r[2], r[3])] if name else []
+            prev = self.thread.get(p["pid"])
+            ids = [r[0] for r in hits]
+            if len(hits) == 1:
+                found[p["pid"]] = ids[0]
+            elif prev and (prev in ids or not hits):
+                found[p["pid"]] = prev
+            elif p["resume"] and (p["resume"] in ids or not hits):
+                found[p["pid"]] = p["resume"]
+            else:
+                unsure.append((p, hits))
+        if unsure:
+            self.pair(found, unsure, rows)
+        return found
+
+    def pair(self, found, unsure, rows):
+        """No title, or several threads share that name: use the threads the daemon
+        holds open, matching a window to the one created right after it started."""
+        try:
+            out = subprocess.run(["/usr/sbin/lsof", "-Fn", "-c", "codex"],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            out = ""
+        live = {l[1:] for l in out.splitlines() if l.startswith("n") and "/rollout-" in l}
+        for p, hits in sorted(unsure, key=lambda u: u[0]["start"]):
+            taken = set(found.values())
+            free = [r for r in (hits or rows) if r[0] not in taken and r[5] in live]
+            near = [r for r in free if -5 <= r[4] - p["start"] <= 120]
+            if near:
+                found[p["pid"]] = min(near, key=lambda r: r[4])[0]
+            elif free:
+                found[p["pid"]] = (free[0] if hits else min(free, key=lambda r: r[4]))[0]
+            elif hits:
+                found[p["pid"]] = hits[0][0]
+
+def _iso(ts):
+    try:
+        return calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
+    except Exception:
+        return 0
+
+class Rollout:
+    """Follows one thread's rollout file, reading only what's new. (A long turn can
+    write many MB, so a fixed-size tail would lose sight of where it started.)"""
+    TURN = re.compile(rb'"payload":\{"type":"(task_started|task_complete|turn_aborted)"')
+
+    def __init__(self, path):
+        self.path, self.pos = path, None
+        self.kind, self.since, self.preview, self.asked = "idle", 0, "", None
+
+    def start(self, f, size):
+        """Offset of a line early enough to include the start of the latest turn."""
+        for back in (2_000_000, 20_000_000):
+            if back >= size:
+                break
+            f.seek(size - back)
+            data = f.read(back)
+            if b'"payload":{"type":"task_started"' in data:
+                return size - back + data.index(b"\n") + 1
+        return 0
+
+    def read(self):
+        try:
+            size = os.path.getsize(self.path)
+            if size != self.pos:
+                with open(self.path, "rb") as f:
+                    if self.pos is None or size < self.pos:
+                        self.__init__(self.path)
+                        self.pos = self.start(f, size)
+                    f.seek(self.pos)
+                    for line in f:
+                        if not line.endswith(b"\n"):
+                            break  # still being written
+                        self.pos += len(line)
+                        self.feed(line)
+        except (OSError, ValueError):
+            pass
+        return ("question" if self.asked else self.kind), self.since, self.preview
+
+    def feed(self, line):
+        turn = b'"event_msg"' in line[:200] and self.TURN.search(line[:400])
+        msg = b'"type":"message"' in line[:400]
+        call = b'request_user_input' in line[:600]
+        if not (turn or msg or call or (self.asked and b"function_call_output" in line[:400])):
+            return
+        try:
+            d = json.loads(line)
+        except ValueError:
+            return
+        pl = d.get("payload") or {}
+        kind = pl.get("type")
+        if turn:
+            self.kind = "working" if kind == "task_started" else "done"
+            self.since = _iso(d.get("timestamp", "")) or time.time()
+        elif kind == "message" and pl.get("role") == "user":
+            self.asked = None  # any message from you closes an open question
+        elif kind == "message" and pl.get("role") == "assistant":
+            for c in pl.get("content") or []:
+                if c.get("type") == "output_text" and c.get("text", "").strip():
+                    self.preview = one_line(c["text"]) or self.preview
+        elif kind == "function_call" and (pl.get("name") or "").startswith("request_user_input"):
+            # the _async one gets an instant output and stays open until you reply
+            self.asked = "async" if pl["name"].endswith("_async") else pl.get("call_id")
+        elif kind == "function_call_output" and pl.get("call_id") == self.asked:
+            self.asked = None
+
+_rollouts = {}  # path -> Rollout
+
+def codex_status(path):
+    """-> (kind, since, preview)"""
+    if path not in _rollouts:
+        _rollouts[path] = Rollout(path)
+    return _rollouts[path].read()
+
+def read_codex(state, watcher):
+    chats = []
+    try:
+        db = codex_db()
+    except Exception:
+        db = None
+    for p in watcher.snapshot():
+        win = TITLES.get(p["tty"])
+        shown = codex_name(win)
+        tid = None if shown == "" else p["thread"]  # title went blank: you ran /new
+        row = None
+        if tid and db is not None:
+            try:
+                row = db.execute("select name, title, first_user_message, rollout_path from threads where id = ?",
+                                 (tid,)).fetchone()
+            except Exception:
+                row = None
+        sid = f"codex:{tid}" if tid else f"codex-pid:{p['pid']}"
+        if tid and f"codex-pid:{p['pid']}" in state["names"]:  # you renamed it before its first message
+            state["names"][sid] = state["names"].pop(f"codex-pid:{p['pid']}")
+            save_state(state)
+        kind, since, preview = "idle", p["start"], ""
+        title = shown or None
+        if row:
+            name, ttl, first, rollout = row
+            lines = (first or ttl or "").strip().splitlines()
+            title = name or (lines[0][:80] if lines else None) or title
+            if rollout:
+                kind, since, preview = codex_status(rollout)
+                since = since or p["start"]
+        if shown and "action required" in shown.lower():
+            kind = "needs"
+        elif shown:
+            if kind == "idle":
+                kind, since = ("working" if win[1] else "done"), win[2]
+            kind, since = settle(kind, since, win)
+        manual = sid in state["names"]
+        if manual:
+            title = state["names"][sid]
+        chats.append(dict(sid=sid, pid=p["pid"], tty=p["tty"], manual=manual,
+                          title=title or ("Codex chat" if shown is None and not tid else "New chat"),
+                          kind=kind, since=since, started=p["start"] * 1000, agent="codex", preview=preview))
+    if db is not None:
+        db.close()
+    chats.sort(key=lambda c: c["started"])
+    return chats
+
+# ───────────────────────── short 1–3 word names ──────────────────────────────
+# Long auto titles never fit a card, so Haiku boils each one down to a 1–3 word
+# label in the background (one batched call, cached until the long title changes).
+# Names you set yourself (r) are never touched. Turn it off with "short_names": false.
+SHORT_FILE = f"{CONFIG_DIR}/short.json"
+
+class ShortNamer:
+    def __init__(self):
+        try:
+            with open(SHORT_FILE) as f:
+                self.cache = json.load(f)
+        except Exception:
+            self.cache = {}
+        self.pending = {}   # sid -> (long title, preview)
+        self.lock = threading.Lock()
+        self.retry_at = 0
+        self.fails = 0
+        self.on = CONFIG["short_names"] and not DEMO and bool(shutil.which("claude"))
+        if self.on:
+            threading.Thread(target=self.loop, daemon=True).start()
+
+    def name(self, c):
+        """Short label for a chat (asks for one in the background if needed)."""
+        if not self.on or c.get("manual") or c["title"] in ("New chat", "Codex chat"):
+            return c["title"]
+        with self.lock:
+            hit = self.cache.get(c["sid"])
+            if not hit or hit.get("src") != c["title"]:
+                self.pending[c["sid"]] = (c["title"], c.get("preview") or "")
+            return hit["name"] if hit else c["title"]
+
+    def loop(self):
+        while True:
+            time.sleep(2)
+            with self.lock:
+                batch = list(self.pending.items())[:12]
+            if not batch or time.time() < self.retry_at:
+                continue
+            got = self.ask(batch)
+            with self.lock:
+                if got is None:
+                    self.fails += 1
+                    self.retry_at = time.time() + min(300, 15 * 2 ** self.fails)
+                    continue
+                self.fails = 0
+                for (sid, (src, _)), label in zip(batch, got):
+                    label = label or " ".join(src.split()[:3])  # unusable answer: first words
+                    self.cache[sid] = {"src": src, "name": label}
+                    if self.pending.get(sid, (None,))[0] == src:
+                        self.pending.pop(sid, None)
+                try:
+                    os.makedirs(os.path.dirname(SHORT_FILE), exist_ok=True)
+                    with open(SHORT_FILE + ".tmp", "w") as f:
+                        json.dump(self.cache, f, indent=1)
+                    os.replace(SHORT_FILE + ".tmp", SHORT_FILE)
+                except Exception:
+                    pass
+
+    def ask(self, batch):
+        listing = "\n".join(f"{n + 1}. title: {t[:200]!r}" + (f" | latest reply: {pv[:120]!r}" if pv else "")
+                            for n, (_, (t, pv)) in enumerate(batch))
+        prompt = ("Give each chat below a short tab label of 1 to 3 words (prefer 2), so someone can "
+                  "spot it at a glance. Title Case, no punctuation, no quotes, no generic words like "
+                  "Chat or Help. Base it on the title; the reply is only context.\n\n" + listing +
+                  f"\n\nAnswer with exactly {len(batch)} lines in the form `N: Label` and nothing else.")
+        env = dict(os.environ); env.pop("TERM_PROGRAM", None)  # so your own Terminal hooks stay quiet
+        try:
+            r = subprocess.run(["claude", "-p", "--model", "haiku", "--no-session-persistence",
+                                "--tools", "", "--", prompt],
+                               capture_output=True, text=True, timeout=90, env=env,
+                               stdin=subprocess.DEVNULL, cwd=HOME, start_new_session=True)
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        out = [None] * len(batch)
+        for line in r.stdout.splitlines():
+            m = re.match(r"\s*(\d+)\s*[:.)-]\s*(.+)", line)
+            if m and 1 <= int(m.group(1)) <= len(batch):
+                label = re.sub(r"[\"'`*.]", "", m.group(2)).strip()
+                words = label.split()
+                if 1 <= len(words) <= 4:
+                    out[int(m.group(1)) - 1] = " ".join(words[:3])
+        return out
+
+# ───────────────────────── demo: made-up chats ───────────────────────────────
+class Demo:
+    def __init__(self):
+        t = self.t0 = time.time()
+        rows = [  # agent, title, kind, seconds ago, last reply
+            ("claude", "Checkout Bug", "question", 40, "Refund to card or credit?"),
+            ("claude", "Landing Page", "working", 133, "Rebuilding the hero now."),
+            ("claude", "Search Speed", "done", 95, "840 ms is now 60 ms."),
+            ("claude", "Weekly Report", "done", 2900, "Saved to week-12.md."),
+            ("codex", "Dark Mode", "working", 48, "Moving colors to tokens."),
+            ("codex", "Flaky Tests", "done", 1500, "200 runs, 0 failures."),
+        ]
+        self.chats = [self.make(n, *row) for n, row in enumerate(rows)]
+        self.seen = {c["sid"]: 0 if c["title"] == "Search Speed" else t + 1 for c in self.chats}
+
+    def make(self, n, agent, title, kind, age, preview):
+        now = time.time()
+        return dict(sid=f"demo:{n}", pid=-1000 - n, tty=f"demo{n}", title=title, kind=kind, since=now - age,
+                    started=n, agent=agent, preview=preview, manual=False)
+
+    def read(self, agent, names):
+        for c in self.chats:  # one chat finishes while you watch
+            if c["title"] == "Landing Page" and c["kind"] == "working" and time.time() - self.t0 > 7:
+                c.update(kind="done", since=time.time() + 2, preview="Live on localhost:3000.")
+        return [dict(c, title=names.get(c["sid"], c["title"])) for c in self.chats if c["agent"] == agent]
+
+    def add(self, agent):
+        self.chats.append(self.make(int(time.time() * 1000), agent, "New chat", "idle", 0, ""))
+
+# ───────────────────────── UI ────────────────────────────────────────────────
+MY_TTY = ""
+for _fd in (0, 1, 2):
+    try:
+        MY_TTY = os.ttyname(_fd); break
+    except Exception:
+        pass
+
+def ago(ts):
+    s = max(0, time.time() - ts)
+    if s < 60: return "just now"
+    if s < 3600: return f"{int(s // 60)}m ago"
+    if s < 86400: return f"{int(s // 3600)}h ago"
+    return f"{int(s // 86400)}d ago"
+
+def dur(ts):
+    s = max(0, int(time.time() - ts))
+    return f"{s}s" if s < 60 else f"{s // 60}m {s % 60:02d}s" if s < 3600 else f"{s // 3600}h {(s % 3600) // 60}m"
+
+class App:
+    def __init__(self, scr):
+        self.scr = scr
+        self.state = load_state()
+        self.chats = []
+        self.sel = 0
+        self.hover = None
+        self.mode = None          # None | "rename" | "close" | "merge"
+        self.buf = ""
+        self.toast = ("", 0)
+        self.rects = []           # (y, x, h, w, action, arg)
+        self.front_tty = None     # chat you're currently looking at
+        self.layout = {"merged": False, "home_first": False, "windows": 1}
+        self.prev_kind = {}
+        self.first = True
+        self.last_refresh = 0
+        self.lock = threading.Lock()
+        self.items = []           # Claude chats, + New Claude, Codex chats, + New Codex
+        self.pos = {}             # item index -> (row, col) on screen, for ↑/↓
+        self.clip = None          # (first, last) rows the card area may draw on
+        self.scroll = 0
+        self.demo = None
+        if DEMO:
+            self.demo = Demo()
+            self.state["seen"] = dict(self.demo.seen)
+            self.layout.update(merged=True, home_first=True)
+        self.codex = CodexWatcher()
+        self.namer = ShortNamer()
+        if not DEMO:
+            threading.Thread(target=self.watch_front, daemon=True).start()
+
+    # background: which tab is in front, and how the windows are laid out
+    def watch_front(self):
+        script = f'''
+set fr to ""
+tell application "System Events" to set fr to name of first process whose frontmost is true
+tell application "Terminal"
+  set ft to ""
+  try
+    set ft to tty of selected tab of front window
+  end try
+  set nwin to 0
+  set homeFirst to "no"
+  set homeTabs to 0
+  set titles to ""
+  repeat with w in windows
+    try
+      set ttys to tty of tabs of w
+      set names to custom title of tabs of w
+      set nwin to nwin + 1
+      repeat with i from 1 to count of ttys
+        set titles to titles & linefeed & (item i of ttys) & (character id 9) & (item i of names)
+        if item i of ttys is "{MY_TTY}" then
+          set homeTabs to count of ttys
+          if i is 1 then set homeFirst to "yes"
+        end if
+      end repeat
+    end try
+  end repeat
+end tell
+return fr & "|" & ft & "|" & nwin & "|" & homeFirst & "|" & homeTabs & titles'''
+        while True:
+            head, *tabs = osa(script).split("\n")
+            if tabs:
+                TITLES.update([t.split("\t", 1) for t in tabs if "\t" in t])
+            parts = head.split("|")
+            if len(parts) == 5:
+                with self.lock:
+                    self.front_tty = parts[1] if parts[0] == "Terminal" else None
+                    self.layout = {"windows": int(parts[2] or 1), "home_first": parts[3] == "yes",
+                                   "merged": int(parts[4] or 0) > 1}
+            time.sleep(1.5)
+
+    def say(self, msg):
+        self.toast = (msg, time.time() + 3)
+
+    def refresh(self):
+        self.chats, self.items = [], []
+        for agent in AGENTS:
+            if self.demo:
+                chats = self.demo.read(agent, self.state["names"])
+            else:
+                chats = read_sessions(self.state) if agent == "claude" else read_codex(self.state, self.codex)
+            self.chats += chats
+            self.items += chats + [dict(new=agent, agent=agent)]
+        for n, c in enumerate(self.chats):
+            c["num"] = n + 1
+            c["full"] = c["title"]
+            c["title"] = self.namer.name(c)
+        now = time.time()
+        with self.lock:
+            front = self.front_tty
+        dirty = False
+        for c in self.chats:
+            seen = self.state["seen"].get(c["sid"])
+            if seen is None or c["tty"] == front:
+                self.state["seen"][c["sid"]] = max(now, c["since"]); dirty = True
+                seen = now
+            c["unread"] = c["kind"] == "done" and c["since"] > seen + 1
+            if c["kind"] == "done":
+                c["kind"] = "yourturn" if c["unread"] else "waiting"
+            prev = self.prev_kind.get(c["pid"])
+            if not self.first and c["tty"] != front and prev == "working" and c["kind"] in ("yourturn", "question", "needs"):
+                notify(c["title"], {"yourturn": "Done — waiting for you", "question": "Has a question for you",
+                                    "needs": "Needs you"}[c["kind"]])
+            self.prev_kind[c["pid"]] = c["kind"]
+        live = {c["sid"] for c in self.chats}
+        for sid in list(self.state["seen"]):
+            if sid not in live and sid not in self.state["names"]:
+                del self.state["seen"][sid]; dirty = True
+        if dirty:
+            save_state(self.state)
+        self.first = False
+        self.sel = min(self.sel, len(self.items) - 1)
+        if (not self.state["merge_asked"] and self.mode is None
+                and self.layout["windows"] > 1 and not self.layout["merged"]):
+            self.mode = "merge"
+
+    # ── drawing ──
+    def put(self, y, x, s, attr=0):
+        h, w = self.scr.getmaxyx()
+        if self.clip and not self.clip[0] <= y <= self.clip[1]:
+            return
+        if 0 <= y < h and x < w:
+            try: self.scr.addstr(y, x, s[: max(0, w - x - (1 if y == h - 1 else 0))], attr)
+            except curses.error: pass
+
+    def box(self, y, x, h, w, attr, dashed=False):
+        hz, vt = ("╌", "╎") if dashed else ("─", "│")
+        self.put(y, x, "╭" + hz * (w - 2) + "╮", attr)
+        for i in range(1, h - 1):
+            self.put(y + i, x, vt, attr); self.put(y + i, x + w - 1, vt, attr)
+        self.put(y + h - 1, x, "╰" + hz * (w - 2) + "╯", attr)
+
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        H, W = scr.getmaxyx()
+        self.rects = []
+        P = PAL
+        faint, muted, text, bright = P["faint"], P["muted"], P["text"], P["bright"]
+        brand = {"claude": P["claude"], "codex": P["codex"]}
+        alert = P["alert"]
+        pad = 3
+
+        # ── header: greeting + clock, then a quiet summary line
+        hour = time.localtime().tm_hour
+        hello = "Good morning" if 5 <= hour < 12 else "Good afternoon" if hour < 17 else "Good evening"
+        self.put(1, pad, hello, bright | curses.A_BOLD)
+        clock = time.strftime("%-I:%M %p  ·  %a %b %-d")
+        self.put(1, W - pad - len(clock), clock, muted)
+        counts = {}
+        for c in self.chats: counts[c["kind"]] = counts.get(c["kind"], 0) + 1
+        x = pad
+        parts = [(f"{len(self.chats)} open", None)]
+        need = counts.get("question", 0) + counts.get("needs", 0)
+        if need: parts.append((f"{need} need{'s' if need == 1 else ''} you", alert))
+        wait = counts.get("yourturn", 0) + counts.get("waiting", 0)
+        if wait: parts.append((f"{wait} waiting for you", bright))
+        if counts.get("working"): parts.append((f"{counts['working']} working", muted))
+        for j, (s, a) in enumerate(parts):
+            if j: self.put(2, x, "  ·  ", faint); x += 5
+            if a is not None:
+                self.put(2, x, "●", a); x += 2
+            self.put(2, x, s, a if a is not None else muted); x += len(s)
+
+        # ── sections
+        gap, ch = 2, 5
+        avail = W - 2 * pad
+        ncols = max(1, (avail + gap) // (32 + gap))
+        cw = min(48, (avail - gap * (ncols - 1)) // ncols)
+        spin = SPIN[int(time.time() * 4) % 4]
+        self.pos = {}
+        cards = []
+        # When the cards don't all fit, scroll just enough to show the selected one.
+        top, bottom = 4, H - 3
+        rows = self.card_rows(ncols, ch)
+        tall = rows[-1][0] + ch if rows else 0
+        want = next((r for r in rows if self.sel in r[1]), None)
+        if want:
+            head = want[0] - (2 if want[2] else 0)  # keep the section title in view
+            self.scroll = min(max(self.scroll, want[0] + ch - (bottom - top)), head)
+        self.scroll = max(0, min(self.scroll, tall - (bottom - top)))
+        self.clip = (top, bottom - 1)
+        sy, row_base = top - self.scroll, 0
+        for agent, name in (("claude", "Claude"), ("codex", "Codex")):
+            if agent not in AGENTS:
+                continue
+            sec = [(i, it) for i, it in enumerate(self.items) if it["agent"] == agent]
+            nopen = sum(1 for _, it in sec if not it.get("new"))
+            self.put(sy, pad, "●", brand[agent])
+            self.put(sy, pad + 2, name, bright | curses.A_BOLD)
+            cnt = f"  {nopen}"
+            self.put(sy, pad + 2 + len(name), cnt, muted)
+            rx = pad + 2 + len(name) + len(cnt) + 2
+            self.put(sy, rx, "─" * max(0, W - pad - rx), P["rule"])
+            sy += 2
+            for j, (i, it) in enumerate(sec):
+                r, col = divmod(j, ncols)
+                self.pos[i] = (row_base + r, col)
+                cards.append((i, it, sy + r * (ch + 1), pad + col * (cw + gap)))
+            nrows = (len(sec) + ncols - 1) // ncols
+            sy += nrows * (ch + 1) + 1
+            row_base += nrows
+
+        for i, c, y, x in cards:
+            if y + ch <= top or y >= bottom: continue
+            whole = y >= top and y + ch <= bottom  # only fully visible cards are clickable
+            active = (i == self.sel)
+            accent = brand[c["agent"]]
+            if c.get("new"):
+                attr = (accent | curses.A_BOLD) if active else faint
+                self.box(y, x, ch, cw, attr, dashed=True)
+                label = "+  New Claude chat" if c["new"] == "claude" else "+  New Codex chat"
+                key = "n" if c["new"] == "claude" else "c"
+                self.put(y + 2, x + (cw - len(label)) // 2, label, (accent | curses.A_BOLD) if active else muted)
+                self.put(y + 3, x + (cw - 1) // 2, key, faint)
+                if whole: self.rects.append((y, x, ch, cw, "new", c["new"]))
+                continue
+            kind = c["kind"]
+            icon, label, icol, lcol = {
+                "working":  (spin, f"Working · {dur(c['since'])}", accent, accent),
+                "yourturn": ("●", f"Waiting for you · {ago(c['since'])}", accent, bright | curses.A_BOLD),
+                "waiting":  ("●", f"Waiting for you · {ago(c['since'])}", muted, text),
+                "question": ("?", "Has a question for you", alert | curses.A_BOLD, alert),
+                "needs":    ("!", "Needs you", alert | curses.A_BOLD, alert),
+                "idle":     ("○", "Ready · no messages yet", faint, muted),
+            }[kind]
+            if c.get("bg"):
+                label = "Waiting for you · task running"
+            if active: border = accent | curses.A_BOLD
+            elif kind in ("question", "needs"): border = alert
+            elif kind == "yourturn": border = accent
+            else: border = faint
+            self.box(y, x, ch, cw, border)
+            if c["num"] <= 9:
+                self.put(y, x + 2, f" {c['num']} ", border if active else muted)
+            tw = cw - 6
+            title = c["title"] if len(c["title"]) <= tw else c["title"][: tw - 1] + "…"
+            self.put(y + 1, x + 2, icon, icol)
+            self.put(y + 1, x + 4, title, (bright | curses.A_BOLD) if kind != "idle" else text)
+            self.put(y + 2, x + 4, label[: cw - 6], lcol)
+            pv = c.get("preview") or ""
+            if pv:
+                pv = pv if len(pv) <= tw else pv[: tw - 1] + "…"
+                self.put(y + 3, x + 4, pv, faint if kind == "idle" else muted)
+            if whole: self.rects.append((y, x, ch, cw, "open", i))
+            if active and whole:
+                bx = x + cw - 10
+                self.put(y, bx, " ✎ ", accent | curses.A_BOLD); self.rects.append((y, bx, 1, 3, "rename", i))
+                self.put(y, bx + 4, " ✕ ", P["danger"] | curses.A_BOLD); self.rects.append((y, bx + 4, 1, 3, "close", i))
+
+        self.clip = None
+
+        # ── bottom bar
+        by = H - 1
+        if self.mode == "rename":
+            self.put(by - 1, pad, "Rename to  ", bright | curses.A_BOLD)
+            self.put(by - 1, pad + 11, self.buf + "▏", brand[self.items[self.sel]["agent"]] | curses.A_BOLD)
+            self.hints(by, pad, [("↵", "save"), ("esc", "cancel"), ("", "empty = automatic title")])
+        elif self.mode == "close":
+            c = self.items[self.sel]
+            q = f"Close “{c['title']}”?  "
+            self.put(by - 1, pad, q, bright | curses.A_BOLD)
+            bx = pad + len(q)
+            self.put(by - 1, bx, " Close ", P["btn_danger"] | curses.A_BOLD); self.rects.append((by - 1, bx, 1, 7, "confirm", None))
+            self.put(by - 1, bx + 9, " Cancel ", P["btn"]); self.rects.append((by - 1, bx + 9, 1, 8, "cancel", None))
+            back = "codex resume" if c["agent"] == "codex" else "claude --resume"
+            self.hints(by, pad, [("y", "close"), ("n", "keep"), ("", f"bring it back later with  {back}")])
+        elif self.mode == "merge":
+            q = "Put your chats in this window as tabs, so ⌘1 always brings you back here?  "
+            self.put(by - 1, pad, q, bright | curses.A_BOLD)
+            bx = pad + len(q)
+            self.put(by - 1, bx, " Yes ", P["btn_ok"] | curses.A_BOLD); self.rects.append((by - 1, bx, 1, 5, "merge_yes", None))
+            self.put(by - 1, bx + 7, " Not now ", P["btn"]); self.rects.append((by - 1, bx + 7, 1, 9, "merge_no", None))
+            self.hints(by, pad, [("y", "yes"), ("n", "not now"), ("", "split again anytime: Window → Move Tab to New Window")])
+        else:
+            msg, until = self.toast
+            if time.time() < until:
+                self.put(by, pad, "✓ " + msg, bright | curses.A_BOLD)
+            else:
+                back = "⌘1 home" if self.layout["merged"] and self.layout["home_first"] else "⌘` windows"
+                new = [(k, label) for a, k, label in (("claude", "n", "new Claude"), ("codex", "c", "new Codex"))
+                       if a in AGENTS]
+                self.hints(by, pad, [("↵", "open")] + new + [("r", "rename"), ("x", "close"), ("q", "quit"),
+                                                             ("", back)])
+        scr.refresh()
+
+    def card_rows(self, ncols, ch):
+        """Every row of cards: (offset from the top, item indexes in it, first row of its section?)"""
+        rows, y = [], 0
+        for agent in AGENTS:
+            idx = [i for i, it in enumerate(self.items) if it["agent"] == agent]
+            y += 2
+            for j in range(0, len(idx), ncols):
+                rows.append((y, idx[j:j + ncols], j == 0))
+                y += ch + 1
+            y += 1
+        return rows
+
+    def hints(self, y, x, pairs):
+        for j, (k, label) in enumerate(pairs):
+            if j: self.put(y, x, "   ", 0); x += 3
+            if k:
+                self.put(y, x, k, PAL["text"] | curses.A_BOLD); x += len(k) + 1
+            self.put(y, x, label, PAL["faint"] if not k else PAL["muted"]); x += len(label)
+
+    # ── actions ──
+    def chat_at(self, i):
+        if i is not None and 0 <= i < len(self.items) and not self.items[i].get("new"):
+            return self.items[i]
+        return None
+
+    def do(self, action, arg=None):
+        if action == "open" and self.chat_at(arg):
+            c = self.chat_at(arg)
+            self.state["seen"][c["sid"]] = time.time(); save_state(self.state)
+            if self.demo:
+                self.say(f"Demo: this would jump to “{c['title']}”"); return
+            threading.Thread(target=jump_to, args=(c["tty"],), daemon=True).start()
+        elif action == "new":
+            agent = arg if arg in NEW_CMDS else "claude"
+            if self.demo:
+                self.demo.add(agent); self.last_refresh = 0; return
+            threading.Thread(target=new_chat, args=(self.layout["merged"], agent), daemon=True).start()
+            self.say(f"Opening a new {'Codex' if agent == 'codex' else 'Claude'} chat…")
+        elif action == "rename" and self.chat_at(arg):
+            self.sel = arg; self.mode = "rename"; self.buf = self.state["names"].get(self.items[arg]["sid"], "")
+        elif action == "close" and self.chat_at(arg):
+            self.sel = arg; self.mode = "close"
+        elif action == "confirm":
+            c = self.chat_at(self.sel)
+            if not c:
+                self.mode = None; return
+            self.mode = None
+            threading.Thread(target=self.close_chat, args=(c,), daemon=True).start()
+            self.say(f"Closing “{c['title']}”…")
+        elif action == "cancel":
+            self.mode = None
+        elif action == "merge_yes":
+            self.mode = None; self.state["merge_asked"] = True; save_state(self.state)
+            threading.Thread(target=merge_windows, daemon=True).start()
+            self.say("Done — ⌘1 brings you back here from any chat")
+        elif action == "merge_no":
+            self.mode = None; self.state["merge_asked"] = True; save_state(self.state)
+
+    def close_chat(self, c):
+        if self.demo:
+            self.demo.chats = [d for d in self.demo.chats if d["sid"] != c["sid"]]
+            return
+        try:
+            os.kill(c["pid"], signal.SIGTERM)
+            for _ in range(30):
+                time.sleep(0.1)
+                os.kill(c["pid"], 0)
+            os.kill(c["pid"], signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            return
+        time.sleep(0.3)
+        close_tab(c["tty"])
+        self.state["names"].pop(c["sid"], None); self.state["seen"].pop(c["sid"], None)
+        save_state(self.state)
+
+    def hit(self, my, mx):
+        for (y, x, h, w, action, arg) in reversed(self.rects):  # buttons drawn last win
+            if y <= my < y + h and x <= mx < x + w:
+                return action, arg
+        return None, None
+
+    def vmove(self, d):
+        if self.sel not in self.pos: return
+        r, col = self.pos[self.sel]
+        row = [(abs(c - col), i) for i, (rr, c) in self.pos.items() if rr == r + d]
+        if row: self.sel = min(row)[1]
+
+    def key(self, k):
+        n = len(self.items)
+        if self.mode == "rename":
+            if k in (27,): self.mode = None
+            elif k in (10, 13, curses.KEY_ENTER):
+                if not self.chat_at(self.sel): self.mode = None; return True
+                sid = self.items[self.sel]["sid"]
+                if self.buf.strip(): self.state["names"][sid] = self.buf.strip()
+                else: self.state["names"].pop(sid, None)
+                save_state(self.state); self.mode = None; self.last_refresh = 0
+            elif k in (curses.KEY_BACKSPACE, 127, 8): self.buf = self.buf[:-1]
+            elif k == 21: self.buf = ""  # ctrl-u
+            elif isinstance(k, str) and k.isprintable(): self.buf += k
+            elif isinstance(k, int) and 32 <= k < 127: self.buf += chr(k)
+            return True
+        ch = chr(k) if isinstance(k, int) and 0 <= k < 256 else k
+        if self.mode == "close":
+            if ch in ("y", "Y", "\n"): self.do("confirm")
+            elif ch in ("n", "N", "\x1b", "q"): self.do("cancel")
+            return True
+        if self.mode == "merge":
+            if ch in ("q", "Q"): return False
+            if ch in ("y", "Y", "\n"): self.do("merge_yes")
+            elif ch in ("n", "N", "\x1b"): self.do("merge_no")
+            return True
+        if ch in ("q", "Q"): return False
+        elif k == curses.KEY_RIGHT or ch == "l": self.sel = min(n - 1, self.sel + 1)
+        elif k == curses.KEY_LEFT or ch == "h": self.sel = max(0, self.sel - 1)
+        elif k == curses.KEY_DOWN or ch == "j": self.vmove(1)
+        elif k == curses.KEY_UP or ch == "k": self.vmove(-1)
+        elif ch in ("\n", "\r") or k == curses.KEY_ENTER:
+            it = self.items[self.sel] if self.sel < n else None
+            if it and it.get("new"): self.do("new", it["new"])
+            elif it: self.do("open", self.sel)
+        elif isinstance(ch, str) and ch in "123456789" and int(ch) <= len(self.chats):
+            c = self.chats[int(ch) - 1]
+            self.sel = next(i for i, it in enumerate(self.items) if it is c); self.do("open", self.sel)
+        elif ch in ("n", "+") and "claude" in AGENTS: self.do("new", "claude")
+        elif ch == "c" and "codex" in AGENTS: self.do("new", "codex")
+        elif ch == "r" and self.chat_at(self.sel): self.do("rename", self.sel)
+        elif ch == "x" and self.chat_at(self.sel): self.do("close", self.sel)
+        return True
+
+    def code_changed(self):
+        """True once this file has a new, finished, valid version on disk."""
+        try:
+            m = os.path.getmtime(SELF)
+        except OSError:
+            return False
+        if not hasattr(self, "code_mtime"):
+            self.code_mtime = m
+        if m == self.code_mtime or time.time() - m < 1.5 or self.mode is not None:
+            return False  # unchanged, still being written, or you're mid-rename/confirm
+        try:
+            with open(SELF, encoding="utf-8") as f:
+                compile(f.read(), SELF, "exec")
+        except Exception:
+            self.code_mtime = m  # broken save: keep running the old code
+            self.say("chats: new version has an error, still on the old one")
+            return False
+        return True
+
+    def run(self):
+        while True:
+            if time.time() - self.last_refresh > 1:
+                if self.code_changed():
+                    save_state(self.state)
+                    return "reload"
+                self.refresh(); self.last_refresh = time.time()
+            self.draw()
+            try:
+                k = self.scr.get_wch()
+            except curses.error:
+                continue
+            if k == curses.KEY_MOUSE:
+                try:
+                    _, mx, my, _, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                action, arg = self.hit(my, mx)
+                if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED):
+                    if bstate & curses.BUTTON1_PRESSED and not bstate & curses.BUTTON1_CLICKED:
+                        continue  # act once, on release/click
+                    if self.mode in ("rename",) and action not in ("rename",):
+                        self.mode = None
+                    if action == "open" and self.mode is None:
+                        self.sel = arg
+                    if action and (self.mode is None or action in ("confirm", "cancel", "merge_yes", "merge_no")):
+                        self.do(action, arg)
+                elif action in ("open", "new") and self.mode is None:  # hover
+                    if action == "open":
+                        self.sel = arg
+                    else:
+                        self.sel = next((i for i, it in enumerate(self.items) if it.get("new") == arg), self.sel)
+            elif k == curses.KEY_RESIZE:
+                pass
+            else:
+                if isinstance(k, str) and len(k) == 1 and self.mode != "rename":
+                    k = ord(k) if ord(k) < 256 else k
+                elif isinstance(k, str) and len(k) == 1 and ord(k) in (10, 13, 27, 127, 8, 21):
+                    k = ord(k)
+                if not self.key(k):
+                    return None
+
+# ───────────────────────── palette: mono base + brand accents ────────────────
+PAL = {}
+def init_palette():
+    rich = curses.COLORS >= 256
+    #        name          256-color fg, bg      8-color fallback fg, bg, extra attr
+    spec = [("faint",      240, -1,   curses.COLOR_WHITE, -1, curses.A_DIM),
+            ("muted",      245, -1,   curses.COLOR_WHITE, -1, curses.A_DIM),
+            ("text",       251, -1,   curses.COLOR_WHITE, -1, 0),
+            ("bright",     255, -1,   curses.COLOR_WHITE, -1, curses.A_BOLD),
+            ("rule",       237, -1,   curses.COLOR_WHITE, -1, curses.A_DIM),
+            ("claude",     173, -1,   curses.COLOR_RED, -1, 0),       # warm Claude orange
+            ("codex",      115, -1,   curses.COLOR_GREEN, -1, 0),     # cool mint
+            ("alert",      222, -1,   curses.COLOR_YELLOW, -1, 0),    # the one "needs you" colour
+            ("danger",     167, -1,   curses.COLOR_RED, -1, 0),
+            ("btn",        252, 237,  curses.COLOR_WHITE, curses.COLOR_BLACK, curses.A_REVERSE),
+            ("btn_danger", 16,  167,  curses.COLOR_BLACK, curses.COLOR_RED, 0),
+            ("btn_ok",     16,  115,  curses.COLOR_BLACK, curses.COLOR_GREEN, 0)]
+    for n, (name, fg, bg, fg8, bg8, extra) in enumerate(spec, start=1):
+        if rich:
+            curses.init_pair(n, fg, bg); PAL[name] = curses.color_pair(n)
+        else:
+            curses.init_pair(n, fg8, bg8); PAL[name] = curses.color_pair(n) | extra
+
+def main(scr):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    init_palette()
+    curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+    curses.mouseinterval(0)
+    print("\033[?1003h", end="", flush=True)  # hover tracking
+    scr.timeout(250)
+    try:
+        return App(scr).run()
+    finally:
+        print("\033[?1003l", end="", flush=True)
+
+def check_args():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__.strip()); sys.exit()
+    if "-v" in args or "--version" in args:
+        print(f"chats {VERSION}"); sys.exit()
+    bad = [a for a in args if a != "--demo"]
+    if bad:
+        sys.exit(f"chats: unknown option {bad[0]} (try chats --help)")
+    if DEMO:
+        return
+    if sys.platform != "darwin":
+        sys.exit("chats only works on macOS. You can still look around with: chats --demo")
+    if os.environ.get("TERM_PROGRAM") != "Apple_Terminal":
+        sys.exit("chats works with Apple's Terminal app, for itself and for your chats.\n"
+                 "Open Terminal and run it there, or look around with: chats --demo")
+
+if __name__ == "__main__":
+    check_args()
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    if MY_TTY:
+        osa_bg(FIND_TAB + f'''
+set r to findTab("{MY_TTY}")
+if r is not missing value then tell application "Terminal" to set custom title of (item 2 of r) to "Home"''')
+    if curses.wrapper(main) == "reload":
+        os.execv(sys.executable, [sys.executable, SELF] + sys.argv[1:])
