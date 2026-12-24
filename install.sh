@@ -3,6 +3,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/vgutgutia/chats/main/install.sh | bash
 set -euo pipefail
 
+# Set only when this is run as a file (./install.sh), never when piped into bash.
+self="${BASH_SOURCE[0]:-}"
+
 main() {
   local url="https://raw.githubusercontent.com/vgutgutia/chats/main/chats"
   local dir="$HOME/.local/bin" here tmp rc
@@ -15,7 +18,7 @@ main() {
   if [ "$(command -v python3 || true)" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; then
     fail "Python is missing. Run  xcode-select --install  and then try again."
   fi
-  python3 -c 'import sys, curses, sqlite3; sys.exit(sys.version_info < (3, 9))' 2>/dev/null \
+  python3 -I -c 'import sys, curses, sqlite3; sys.exit(sys.version_info < (3, 9))' 2>/dev/null \
     || fail "Python 3.9 or newer is needed. Run  xcode-select --install  and then try again."
 
   mkdir -p "$dir"
@@ -23,13 +26,16 @@ main() {
   trap "rm -f '$tmp'" EXIT
 
   # From a clone, use the file next to this script. Otherwise download it.
-  here=$(cd "$(dirname "${BASH_SOURCE[0]:-/nowhere/x}")" 2>/dev/null && pwd || true)
-  if [ -n "$here" ] && [ -f "$here/chats" ] && [ -f "$here/install.sh" ]; then
+  here=""
+  if [ "$(basename -- "$self")" = "install.sh" ] && [ -f "$self" ]; then
+    here=$(cd "$(dirname -- "$self")" && pwd)
+  fi
+  if [ -n "$here" ] && [ -f "$here/chats" ]; then
     cp "$here/chats" "$tmp"
   else
     curl -fsSL "$url" -o "$tmp" || fail "the download failed. Check your connection and try again."
   fi
-  python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), "chats", "exec")' "$tmp" \
+  python3 -I -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), "chats", "exec")' "$tmp" \
     || fail "the download looks broken, so nothing was changed."
 
   # Never overwrite some other program that happens to be called chats.

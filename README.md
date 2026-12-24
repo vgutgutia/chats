@@ -77,7 +77,7 @@ Optional. Create `~/.config/chats/config.json` with any of these, then restart `
 
 `chats` reads the session files that Claude Code and Codex already keep on your Mac. It has no server, account or tracking.
 
-One feature goes online: short names. It sends each chat's title and the start of its latest reply, **including Codex chats**, to Claude Haiku through your own `claude` command, which uses a little of your Claude usage. Set `"short_names": false` to turn it off.
+One feature goes online: short names. It sends each chat's title, **including Codex chats** (often your first message), to Claude Haiku through your own `claude` command, which uses a little of your Claude usage. Set `"short_names": false` to turn it off.
 
 ## Update or uninstall
 
